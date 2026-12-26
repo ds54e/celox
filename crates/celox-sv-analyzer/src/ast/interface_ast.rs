@@ -203,6 +203,13 @@ fn analyze_body(
             .cloned(),
     );
     symbols.parameters = parameters;
+    let tree = &tree.with_functions(module.constant_functions.clone());
+    symbols.clocking_outputs.extend(clocking::interface_outputs(
+        tree,
+        session,
+        &symbols.const_env,
+        &symbols.type_aliases,
+    )?);
     Ok(module)
 }
 

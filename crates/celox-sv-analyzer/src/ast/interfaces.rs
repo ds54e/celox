@@ -323,14 +323,6 @@ fn prototypes_from_files(
                             // `x` of clockvar `cb.x` (14.16), whose reference
                             // is to `cb`.
                             let file = &files[interface.file];
-                            let member_of = |span: &Span, var: &str| {
-                                let index =
-                                    file.tokens.partition_point(|&(start, _)| start < span.1);
-                                file.tokens.get(index).map(|&token| file.text(token)) == Some(".")
-                                    && file.tokens.get(index + 1).is_some_and(|&token| {
-                                        normalize_identifier(file.text(token)) == var
-                                    })
-                            };
                             member.initializer.is_some()
                                 || behavior_captures.get(&member.name) == Some(&Direction::Output)
                                 || interface
@@ -340,7 +332,8 @@ fn prototypes_from_files(
                                 || interface.clocking_outputs.iter().any(|(block, var)| {
                                     var == &member.name
                                         && interface.references.iter().any(|(span, name)| {
-                                            written(span, name, block) && member_of(span, var)
+                                            written(span, name, block)
+                                                && file.next_member(*span).as_ref() == Some(var)
                                         })
                                 })
                         })
@@ -818,6 +811,17 @@ impl<'a> File<'a> {
             .map(|index| self.text(self.tokens[index]))
     }
 
+    /// The name in the member selection immediately after `base`.
+    fn next_member(&self, base: Span) -> Option<String> {
+        let index = self.tokens.partition_point(|&(start, _)| start < base.1);
+        if self.text(*self.tokens.get(index)?) != "." {
+            return None;
+        }
+        Some(normalize_identifier(
+            self.text(*self.tokens.get(index + 1)?),
+        ))
+    }
+
     /// The references `h<selects>.item` and bare `h` in `span` to a name
     /// `h` that `is_handle` accepts. The references are found in the tokens,
     /// as the parser represents `h.item` either as a hierarchical name or as
@@ -998,8 +1002,8 @@ struct InterfaceDecl {
     references: Vec<(Span, String)>,
     /// The start offsets of the assignment targets in the interface text.
     lvalues: HashSet<usize>,
-    /// The names of the clocking blocks of the interface.
-    clockings: HashSet<String>,
+    /// The event and helper signals of each clocking block of the interface.
+    clockings: HashMap<String, Vec<String>>,
     /// The members the clocking blocks declare, in declaration order.
     clocking_members: Vec<String>,
     /// The output and inout clockvars of the clocking blocks, by block, which
@@ -1181,7 +1185,7 @@ impl InterfaceDecl {
     ) -> Result<(), AnalyzerError> {
         match self
             .clockings
-            .iter()
+            .keys()
             .find(|block| captured.contains_key(*block))
         {
             Some(block) => Err(unsupported(format!(
@@ -1654,6 +1658,20 @@ impl<'a> Design<'a> {
             for item in items {
                 match item {
                     ModportItem::Member(direction, member) => {
+                        // Direct access follows the declared direction, even
+                        // if a clockvar can drive the same signal (25.5.5).
+                        if *direction == Direction::Input
+                            && uses.writes.iter().any(|(handle, name, context)| {
+                                handle == port_name
+                                    && name == member
+                                    && *context != Context::UnknownPort
+                            })
+                        {
+                            return Err(AnalyzerError::InputModportAssignment {
+                                member: member.clone(),
+                                target: format!("{interface_name}.{modport}"),
+                            });
+                        }
                         listed.insert(member.clone(), *direction);
                     }
                     ModportItem::Clocking(block) => {
@@ -1665,6 +1683,23 @@ impl<'a> Design<'a> {
                 }
             }
             let accessible: HashSet<String> = listed.keys().cloned().collect();
+            // A clocking modport grants access to cb, not to its underlying
+            // signals (25.5.5). Carry the samples and marker from the owner.
+            // The block's outputs need a connection back to the instance
+            // when driven. Its ordering counters are shared references.
+            for item in items {
+                let ModportItem::Clocking(block) = item else {
+                    continue;
+                };
+                for member in &interface.clockings[block] {
+                    listed.entry(member.clone()).or_insert(Direction::Input);
+                }
+                for (owner, var) in &interface.clocking_outputs {
+                    if owner == block {
+                        listed.insert(var.clone(), Direction::Output);
+                    }
+                }
+            }
             // An imported function runs in the interface scope, so the
             // members it accesses pass through the port whatever the modport
             // lists, but only when the module or a child calls it.
@@ -1683,6 +1718,7 @@ impl<'a> Design<'a> {
             let mut driven: HashSet<String> = uses
                 .writes
                 .iter()
+                .chain(&uses.clocking_drives)
                 .filter(|(handle, _, _)| handle == port_name)
                 .map(|(_, member, _)| member.clone())
                 .collect();
@@ -1759,7 +1795,7 @@ impl<'a> Design<'a> {
         // Without a modport every member is reachable. A member the module or
         // a child writes is an output.
         let mut written: HashSet<String> = HashSet::default();
-        for (handle, member, context) in &uses.writes {
+        for (handle, member, context) in uses.writes.iter().chain(&uses.clocking_drives) {
             if handle == port_name && interface.member(member).is_some() {
                 if *context != Context::Module {
                     return Err(conditional_write(member, *context));
@@ -2053,7 +2089,7 @@ impl<'a> Design<'a> {
             if !is_port(&reference.handle, reference.span) {
                 continue;
             }
-            if let Some((item, _)) = reference.item {
+            if let Some((item, span)) = reference.item {
                 let context = context(reference.span);
                 if unknown.contains(&reference.span.0) {
                     uses.writes.push((
@@ -2063,8 +2099,18 @@ impl<'a> Design<'a> {
                     ));
                 }
                 if lvalues.contains(&reference.span.0) {
-                    uses.writes
-                        .push((reference.handle.clone(), item.clone(), context));
+                    // p.cb.x writes the clocking signal x, not the event cb.
+                    if let Some(interface) = interface_at(&reference.handle, reference.span)
+                        && let Some(declaration) = self.interfaces.get(&interface)
+                        && declaration.clockings.contains_key(&item)
+                        && let Some(var) = file.next_member(span)
+                    {
+                        uses.clocking_drives
+                            .push((reference.handle.clone(), var, context));
+                    } else {
+                        uses.writes
+                            .push((reference.handle.clone(), item.clone(), context));
+                    }
                 }
                 uses.references.push((reference.handle, item, context));
             }
@@ -2796,6 +2842,8 @@ struct ModuleUses {
     /// `(handle, member, context)` assignment targets, including actual
     /// arguments of subroutine ports that write them.
     writes: Vec<(String, String, Context)>,
+    /// Synchronous drives target a signal without writing it directly.
+    clocking_drives: Vec<(String, String, Context)>,
     /// `(handle, item, context)` references, including function calls.
     references: Vec<(String, String, Context)>,
     children: Vec<ChildBinding>,
@@ -3072,7 +3120,7 @@ impl InterfaceDecl {
             aliases: HashMap::default(),
             references: Vec::new(),
             lvalues: HashSet::default(),
-            clockings: HashSet::default(),
+            clockings: HashMap::default(),
             clocking_members: Vec::new(),
             clocking_outputs: Vec::new(),
         };
@@ -3122,7 +3170,7 @@ impl InterfaceDecl {
                     ModportItem::Member(_, member) if interface.member(member).is_none() => {
                         (member, "a member")
                     }
-                    ModportItem::Clocking(block) if !interface.clockings.contains(block) => {
+                    ModportItem::Clocking(block) if !interface.clockings.contains_key(block) => {
                         (block, "a clocking block")
                     }
                     ModportItem::Import(function) if interface.function(function).is_none() => {
@@ -3590,10 +3638,11 @@ impl InterfaceDecl {
                 let Some(block) = clocking::block(native, *id)? else {
                     return Ok(());
                 };
-                for name in clocking::variables(&block) {
+                let variables = clocking::variables(&block);
+                for name in &variables {
                     self.clocking_members.push(name.clone());
                     self.add_member(Member {
-                        name,
+                        name: name.clone(),
                         data_type: None,
                         dimensions: Vec::new(),
                         initializer: None,
@@ -3603,7 +3652,7 @@ impl InterfaceDecl {
                     self.clocking_outputs
                         .push((block.name.clone(), var.name.clone()));
                 }
-                self.clockings.insert(block.name.clone());
+                self.clockings.insert(block.name, variables);
                 self.items.push(Item::Process(span));
             }
             _ => {
